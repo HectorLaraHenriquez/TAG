@@ -231,3 +231,65 @@ class RemoteDataTest {
         assertEquals(mapOf(1L to 1.0, 2L to 2.0), m.mapValues { it.value.base })
     }
 }
+
+class SessionTest {
+    private val day = 24 * 3600 * 1000L
+    private val t0 = java.time.LocalDateTime.parse("2026-11-28T23:00:00").atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+    @Test
+    fun sesionQueCruzaMedianocheCuentaEnElDiaDeInicio() {
+        val s = Session(1, t0, t0 + 3 * 3600 * 1000L, meters = 24000.0, kmPerL = 12.0, fuelPrice = 1300.0)
+        val passes = listOf(Pass(t0 + 600_000, 10, 500.0), Pass(t0 + 2 * 3600 * 1000L, 11, 300.0), Pass(t0 + day, 12, 100.0))
+        val inc = listOf(Income(1, t0 + 1000, "2026-11-28", 1, 20000.0, "viaje"), Income(2, t0 + day, "2026-11-29", null, 5000.0, ""))
+        val m = summarizeDays(listOf(s), passes, inc, { it.price })
+        assertEquals(setOf("2026-11-28", "2026-11-29"), m.keys)
+        val d1 = m["2026-11-28"]!!
+        assertEquals(1, d1.blocks.size)
+        assertEquals(2, d1.passCount)                 // la pasada de la 01:00 queda en la sesión del 28
+        assertEquals(800.0, d1.tag, 0.0)
+        assertEquals(2600.0, d1.fuel, 0.01)           // 24 km / 12 km/l * 1300
+        assertEquals(20000.0 - 800.0 - 2600.0, d1.net, 0.01)
+        val d2 = m["2026-11-29"]!!
+        assertNull(d2.blocks.single().session)
+        assertEquals(5000.0 - 100.0, d2.net, 0.0)
+    }
+
+    @Test
+    fun variasSesionesPorDia() {
+        val a = Session(1, t0 - 10 * 3600 * 1000L, t0 - 9 * 3600 * 1000L)
+        val b = Session(2, t0 - 5 * 3600 * 1000L, t0 - 4 * 3600 * 1000L)
+        val m = summarizeDays(listOf(b, a), listOf(Pass(t0 - 4 * 3600 * 1000L - 60_000, 1, 100.0)), emptyList(), { it.price })
+        val d = m.values.single()
+        assertEquals(listOf(1L, 2L), d.blocks.map { it.session!!.id })
+        assertEquals(100.0, d.blocks[1].tag, 0.0)
+    }
+
+    @Test
+    fun odometroIgnoraRuidoYSaltos() {
+        val o = Odometer()
+        var m = 0.0
+        // 1 km recto a 20 m/s
+        for (i in 0..50) m += o.feed(Fix(-33.45 + i * 20 / 111194.93, -70.65, i * 1000L * 1), 5f)
+        assertEquals(1000.0, m, 5.0)
+        // detenido con ruido de ±4 m
+        val base = m
+        for (i in 0..30) m += o.feed(Fix(-33.45 + 1000 / 111194.93 + (if (i % 2 == 0) 4 else -4) / 111194.93, -70.65, 60_000L + i * 2000), 5f)
+        assertEquals(base, m, 15.0)
+        // salto imposible (10 km en 2 s): no suma
+        m += o.feed(Fix(-33.36, -70.65, 60_000L + 31 * 2000), 5f)
+        assertEquals(base, m, 15.0)
+    }
+
+    @Test
+    fun importaCsvDeRegistros() {
+        val gs = listOf(Gantry(5, 0.0, 0.0, "P1 Ruta 78 - Santa Elena", "", "Autopista Vespucio Norte"), Gantry(7, 0.0, 0.0, "", "", "X"))
+        val csv = "﻿fecha,hora,portico,via,concesionaria,tarifa\n" +
+            "2026-11-20,08:15:00,\"P1 Ruta 78 - Santa Elena\",\"Autopista Vespucio Norte\",\"\",241\n" +
+            "2026-11-20,09:00:00,\"7\",\"X\",\"\",\n" +
+            "2026-11-20,09:30:00,\"No existe\",\"\",\"\",100\n"
+        val ps = parseRecordsCsv(csv, gs)
+        assertEquals(listOf(5L, 7L), ps.map { it.id })
+        assertEquals(241.0, ps[0].price!!, 0.0); assertNull(ps[1].price)
+        assertEquals(listOf("a,b", "c\"d", ""), splitCsvLine("\"a,b\",\"c\"\"d\","))
+    }
+}

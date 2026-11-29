@@ -48,6 +48,15 @@ class MainActivity : Activity() {
     private val REQ_TARIFFS = 4
     private val REQ_GANTRIES_CSV = 5
     private val REQ_GUIDE = 6
+    private val REQ_RECORDS = 7
+    private val REQ_BACKUP_OUT = 8
+    private val REQ_BACKUP_IN = 9
+    private lateinit var dateTitle: TextView
+    private lateinit var daySummary: TextView
+    private lateinit var detail: ScrollView
+    private lateinit var detailCol: LinearLayout
+    private var detailDay = ""
+    private var detailSession: Long? = null
     private val TAB_MAP = 2
     private lateinit var guide: ScrollView
     private lateinit var guideCol: LinearLayout
@@ -134,7 +143,7 @@ class MainActivity : Activity() {
         root.addView(header)
 
         val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val names = listOf("Día", "Historial", "Mapa", "Ajustes")
+        val names = listOf("Sesiones", "Historial", "Mapa", "Ajustes")
         tabs = names.mapIndexed { i, n ->
             Button(this).apply {
                 text = n; isAllCaps = false; textSize = 15f; setTextColor(MUT); background = null; stateListAnimator = null
@@ -145,13 +154,24 @@ class MainActivity : Activity() {
         tabs.forEach { nav.addView(it) }
         root.addView(nav)
 
-        // Día
-        btnTrack = btn("Iniciar seguimiento", ACC, 0xFF06281A.toInt(), false) { toggleTracking() }
+        // Sesiones del día
+        btnTrack = btn("Iniciar sesión", ACC, 0xFF06281A.toInt(), false) { toggleTracking() }
         btnTrack.setTypeface(btnTrack.typeface, Typeface.BOLD)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val dayCol = column()
         dayCol.addView(btnTrack)
-        dayCol.addView(btn("Importar recorrido (GPX / CSV)") { pickTrack() })
+        val dateBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        fun arrow(t: String, delta: Long) = tv(t, 26f, TX, true).apply {
+            setPadding(dp(14), dp(2), dp(14), dp(6)); setOnClickListener { shiftDay(delta) }
+        }
+        dateTitle = tv("", 17f, TX, true).apply { gravity = Gravity.CENTER; setOnClickListener { showTab(1); render() } }
+        dateBar.addView(arrow("‹", -1))
+        dateBar.addView(dateTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        dateBar.addView(arrow("›", 1))
+        dayCol.addView(dateBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+        daySummary = tv("", 13f, MUT).apply { gravity = Gravity.CENTER; setPadding(0, dp(2), 0, dp(10)) }
+        dayCol.addView(daySummary)
+        dayCol.addView(btn("+ Ingreso del día") { editIncome(null, viewDay, null) })
         dayCol.addView(list)
 
         // Historial
@@ -169,6 +189,7 @@ class MainActivity : Activity() {
             setOnEditorActionListener { _, _, _ -> saveDefPrice(); false }
         }
         setCol.addView(defPrice, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(14) })
+        setCol.addView(btn("Consumo del auto y precio de la bencina") { fuelDialog(null) })
         setCol.addView(btn("Actualizar pórticos y tarifas") { downloadGantries(null) })
         setCol.addView(btn("Guía de configuración") { showGuide() })
         setCol.addView(btn("Importar tarifas (JSON)") { pick(REQ_TARIFFS) })
@@ -176,6 +197,10 @@ class MainActivity : Activity() {
         setCol.addView(btn("Excluir de la optimización de batería") { requestBatteryExemption() })
         setCol.addView(btn("Permitir aviso flotante sobre otras apps") { requestOverlay() })
         setCol.addView(btn("Exportar registros a CSV") { exportCsv() })
+        setCol.addView(btn("Importar registros (CSV exportado)") { pick(REQ_RECORDS) })
+        setCol.addView(btn("Exportar respaldo completo") { createFile(REQ_BACKUP_OUT, "tagtracker_respaldo_" + dayKey(System.currentTimeMillis()) + ".json", "application/json") })
+        setCol.addView(btn("Restaurar respaldo") { pick(REQ_BACKUP_IN) })
+        setCol.addView(btn("Importar recorrido (GPX / CSV)") { pickTrack() })
         setCol.addView(btn("Borrar todos los registros", CARD, BAD) { confirmClear() })
         gInfo = tv("", 13f, MUT)
         setCol.addView(gInfo)
@@ -226,14 +251,17 @@ class MainActivity : Activity() {
         root.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         guideCol = column().apply { setPadding(dp(16), dp(24), dp(16), dp(32)) }
         guide = ScrollView(this).apply { setBackgroundColor(BG); isClickable = true; addView(guideCol); visibility = View.GONE }
+        detailCol = column().apply { setPadding(dp(14), dp(16), dp(14), dp(32)) }
+        detail = ScrollView(this).apply { setBackgroundColor(BG); isClickable = true; addView(detailCol); visibility = View.GONE }
         val top = FrameLayout(this)
-        top.addView(root); top.addView(guide)
+        top.addView(root); top.addView(detail); top.addView(guide)
         setContentView(top)
         showTab(0)
         // Versiones anteriores guardaban las tarifas incluidas como si fueran manuales: se limpian una vez.
         if (Store.lastSync == 0L && Store.gantries.isNotEmpty()) {
             try { Store.dropManualEqualTo(parseTariffFile(bundledTariffs(), Store.gantries).first) } catch (e: Exception) {}
         }
+        if (!TrackingService.running) Store.closeStaleSession()
         if (!Store.onboarded) showGuide()
     }
 
@@ -256,54 +284,199 @@ class MainActivity : Activity() {
     }
 
     // ---------- render ----------
+    private fun signed(n: Double) = (if (n < 0) "−" else "+") + money(Math.abs(n))
+
+    private fun shiftDay(delta: Long) {
+        viewDay = java.time.LocalDate.parse(viewDay).plusDays(delta).toString(); render()
+    }
+
+    private fun sessionNumber(sum: DaySummary?, id: Long): Int =
+        (sum?.blocks?.filter { it.session != null }?.indexOfFirst { it.session!!.id == id } ?: -1) + 1
+
+    private fun sessionTitle(b: Block, sum: DaySummary?): String {
+        val se = b.session ?: return "Sin sesión"
+        val end = se.end?.let { hhmm(it) + (if (dayKey(it) != se.day) " (+1)" else "") } ?: "en curso"
+        return "Sesión ${sessionNumber(sum, se.id)} · ${hhmm(se.start)} – $end"
+    }
+
     private fun render() {
         val today = dayKey(System.currentTimeMillis())
-        val all = Store.snapshot()
-        val dayList = all.filter { dayKey(it.t) == viewDay }
-        total.text = money(dayList.sumOf { Store.priceOf(it) ?: 0.0 })
-        dayLabel.text = (if (viewDay == today) "Hoy · " else "") + viewDay + " · " + dayList.size + " pórtico" + (if (dayList.size == 1) "" else "s")
+        val sums = Store.summaries()
+        val ds = sums[viewDay]
+        val net = ds?.net ?: 0.0
+        total.text = if (net < 0) "−" + money(-net) else money(net)
+        total.setTextColor(if (net < 0) BAD else ACC)
+        dayLabel.text = (if (viewDay == today) "Hoy · " else "") + "neto del día"
         statusTv.text = Store.status
         val running = TrackingService.running
-        btnTrack.text = if (running) "Detener seguimiento" else "Iniciar seguimiento"
+        btnTrack.text = if (running) "Detener sesión" else "Iniciar sesión"
         btnTrack.background = shape(if (running) BAD else ACC)
         btnTrack.setTextColor(if (running) Color.WHITE else 0xFF06281A.toInt())
+        dateTitle.text = dayTitle(viewDay)
+        daySummary.text = if (ds == null) "Sin movimientos" else
+            "Ingresos ${money(ds.income)} · TAG ${money(ds.tag)} · Bencina ${money(ds.fuel)}\n" +
+                "${ds.sessionCount} sesión" + (if (ds.sessionCount == 1) "" else "es") + " · ${formatKm(ds.km)} · ${ds.passCount} pórticos"
 
         list.removeAllViews()
-        if (dayList.isEmpty()) list.addView(tv("Sin pasadas registradas este día.", 14f, MUT).apply { gravity = Gravity.CENTER; setPadding(0, dp(24), 0, dp(24)) })
-        for (p in dayList.asReversed()) {
-            val (name, sub) = Store.label(p.id)
+        if (ds == null || ds.blocks.isEmpty()) list.addView(tv("Sin sesiones este día.", 14f, MUT).apply { gravity = Gravity.CENTER; setPadding(0, dp(24), 0, dp(24)) })
+        for (b in ds?.blocks.orEmpty()) {
             val r = row()
-            val cal = java.util.Calendar.getInstance().apply { timeInMillis = p.t }
-            r.addView(tv("%02d:%02d".format(cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE)), 13f, MUT),
-                LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
-            val nameCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            nameCol.addView(tv(name, 16f))
-            if (sub.isNotEmpty()) nameCol.addView(tv(sub, 12f, MUT).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
-            r.addView(nameCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            val pr = Store.priceOf(p)
-            r.addView(tv(if (pr == null) "fijar tarifa" else money(pr), if (pr == null) 13f else 15f, if (pr == null) WARN else TX, pr != null).apply {
-                setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { editPrice(p) }
-            })
-            r.addView(tv("×", 20f, MUT).apply { setPadding(dp(8), dp(4), dp(4), dp(4)); setOnClickListener { Store.deletePass(p.t, p.id) } })
+            val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            c.addView(tv(sessionTitle(b, ds), 16f, TX, true))
+            c.addView(tv(if (b.session != null) "${formatKm(b.km)} · ${b.passes.size} pórticos" else "${b.passes.size} pórticos fuera de sesión", 12f, MUT))
+            c.addView(tv("Ingresos ${money(b.income)} · TAG ${money(b.tag)}" + (if (b.session != null) " · Bencina ${money(b.fuel)}" else ""), 12f, MUT))
+            r.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            r.addView(tv(signed(b.net), 16f, if (b.net < 0) BAD else ACC, true))
+            r.setOnClickListener { openDetail(viewDay, b.session?.id) }
             list.addView(r)
         }
 
         days.removeAllViews()
-        val byDay = all.groupBy { dayKey(it.t) }.toSortedMap(compareByDescending<String> { it })
-        if (byDay.isEmpty()) days.addView(tv("Aún no hay registros.", 14f, MUT).apply { gravity = Gravity.CENTER; setPadding(0, dp(24), 0, dp(24)) })
-        for ((k, ps) in byDay) {
+        if (sums.isEmpty()) days.addView(tv("Aún no hay registros.", 14f, MUT).apply { gravity = Gravity.CENTER; setPadding(0, dp(24), 0, dp(24)) })
+        for (k in sums.keys.sortedDescending()) {
+            val d = sums.getValue(k)
             val r = row()
             val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            c.addView(tv(k, 16f)); c.addView(tv(ps.size.toString() + " pórticos", 12f, MUT))
+            c.addView(tv(dayTitle(k), 15f, TX, true))
+            c.addView(tv("${d.sessionCount} sesión" + (if (d.sessionCount == 1) "" else "es") + " · ${formatKm(d.km)} · ${d.passCount} pórticos", 12f, MUT))
+            c.addView(tv("Ingresos ${money(d.income)} · TAG ${money(d.tag)} · Bencina ${money(d.fuel)}", 12f, MUT))
             r.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            r.addView(tv(money(ps.sumOf { Store.priceOf(it) ?: 0.0 }), 15f, TX, true))
+            r.addView(tv(signed(d.net), 15f, if (d.net < 0) BAD else ACC, true))
             r.setOnClickListener { viewDay = k; showTab(0); render() }
             days.addView(r)
         }
+        if (detail.visibility == View.VISIBLE) renderDetail(sums)
         if (tab == TAB_MAP) drawMap()
         if (guide.visibility == View.VISIBLE) renderGuide()
         gInfo.text = if (Store.gantries.isNotEmpty()) "${Store.gantries.size} pórticos cargados · ${Store.tariffCount()} con tarifa" +
             (if (Store.lastSync > 0) " · actualizado " + dayKey(Store.lastSync) else "") + "." else "No hay pórticos cargados todavía."
+    }
+
+    // ---------- detalle de una sesión ----------
+    private fun openDetail(day: String, session: Long?) {
+        detailDay = day; detailSession = session
+        detail.visibility = View.VISIBLE; detail.scrollTo(0, 0)
+        renderDetail(Store.summaries())
+    }
+
+    private fun closeDetail() { detail.visibility = View.GONE }
+
+    private fun renderDetail(sums: Map<String, DaySummary>) {
+        val sum = sums[detailDay]
+        val b = sum?.blocks?.firstOrNull { it.session?.id == detailSession }
+        if (b == null) { closeDetail(); return }
+        val se = b.session
+        detailCol.removeAllViews()
+        detailCol.addView(tv("‹ Volver", 16f, ACC, true).apply { setPadding(0, dp(4), 0, dp(12)); setOnClickListener { closeDetail() } })
+        detailCol.addView(tv(sessionTitle(b, sum), 20f, TX, true))
+        detailCol.addView(tv(dayTitle(detailDay), 13f, MUT))
+        detailCol.addView(tv(signed(b.net), 40f, if (b.net < 0) BAD else ACC, true).apply { setPadding(0, dp(6), 0, dp(2)) })
+        detailCol.addView(tv("Ingresos ${money(b.income)} · TAG ${money(b.tag)}" + (if (se != null) " · Bencina ${money(b.fuel)}" else ""), 13f, MUT)
+            .apply { setPadding(0, 0, 0, dp(12)) })
+        if (se != null) {
+            val r = row()
+            val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            c.addView(tv(formatKm(se.km) + " recorridos", 16f, TX, true))
+            c.addView(tv(if (se.kmPerL > 0 && se.fuelPrice > 0) String.format(LOCALE_CL, "%.1f km/l · %s por litro", se.kmPerL, money(se.fuelPrice))
+                else "Falta el consumo o el precio de la bencina", 12f, if (se.kmPerL > 0 && se.fuelPrice > 0) MUT else WARN))
+            r.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            r.addView(tv("Editar", 14f, ACC, true).apply { setPadding(dp(8), dp(8), dp(4), dp(8)) })
+            r.setOnClickListener { fuelDialog(se) }
+            detailCol.addView(r)
+        }
+        detailCol.addView(btn("+ Agregar ingreso", ACC, 0xFF06281A.toInt(), false) { editIncome(null, detailDay, se?.id) }
+            .apply { setTypeface(typeface, Typeface.BOLD) })
+        detailCol.addView(tv("Movimientos", 13f, MUT, true).apply { setPadding(0, dp(6), 0, dp(6)) })
+
+        class Item(val t: Long, val view: View)
+        val items = ArrayList<Item>()
+        fun itemRow(time: String, title: String, sub: String, amount: String, color: Int, onClick: () -> Unit, onDelete: (() -> Unit)?): View {
+            val r = row()
+            r.addView(tv(time, 13f, MUT), LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT))
+            val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            c.addView(tv(title, 15f))
+            if (sub.isNotEmpty()) c.addView(tv(sub, 12f, MUT).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
+            r.addView(c, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            r.addView(tv(amount, 15f, color, true).apply { setPadding(dp(8), dp(6), dp(4), dp(6)) })
+            if (onDelete != null) r.addView(tv("×", 20f, MUT).apply { setPadding(dp(8), dp(2), dp(2), dp(2)); setOnClickListener { onDelete() } })
+            r.setOnClickListener { onClick() }
+            return r
+        }
+        for (i in b.incomes) items.add(Item(i.t, itemRow(hhmm(i.t), i.note.ifEmpty { "Ingreso" }, "", "+" + money(i.amount), ACC,
+            { editIncome(i, detailDay, se?.id) }, { confirm("Eliminar ingreso", "¿Eliminar este ingreso de ${money(i.amount)}?") { Store.deleteIncome(i.id) } })))
+        for (p in b.passes) {
+            val (name, sub) = Store.label(p.id)
+            val pr = Store.priceOf(p)
+            items.add(Item(p.t, itemRow(hhmm(p.t), name, sub, if (pr == null) "fijar tarifa" else "−" + money(pr), if (pr == null) WARN else TX,
+                { editPrice(p) }, { Store.deletePass(p.t, p.id) })))
+        }
+        if (se != null) items.add(Item(se.end ?: Long.MAX_VALUE, itemRow(se.end?.let { hhmm(it) } ?: "…", "Bencina estimada",
+            if (se.kmPerL > 0 && se.fuelPrice > 0) String.format(LOCALE_CL, "%s ÷ %.1f km/l × %s", formatKm(se.km), se.kmPerL, money(se.fuelPrice)) else "Toca para indicar consumo y precio",
+            "−" + money(b.fuel), TX, { fuelDialog(se) }, null)))
+        if (items.isEmpty()) detailCol.addView(tv("Sin movimientos.", 14f, MUT).apply { gravity = Gravity.CENTER; setPadding(0, dp(16), 0, dp(16)) })
+        items.sortedBy { it.t }.forEach { detailCol.addView(it.view) }
+
+        if (se != null && se.id != Store.activeId) {
+            detailCol.addView(View(this), LinearLayout.LayoutParams(1, dp(16)))
+            detailCol.addView(btn("Eliminar sesión", CARD, BAD) {
+                dialog().setTitle("Eliminar sesión")
+                    .setMessage("Se eliminan la sesión y sus ingresos. ¿Qué hacer con sus ${b.passes.size} pasadas por pórticos?")
+                    .setNeutralButton("Cancelar", null)
+                    .setNegativeButton("Conservarlas") { _, _ -> Store.deleteSession(se.id, false) }
+                    .setPositiveButton("Eliminarlas") { _, _ -> Store.deleteSession(se.id, true) }
+                    .show()
+            })
+        }
+    }
+
+    private fun confirm(title: String, msg: String, ok: () -> Unit) {
+        dialog().setTitle(title).setMessage(msg).setNegativeButton("Cancelar", null).setPositiveButton("Aceptar") { _, _ -> ok() }.show()
+    }
+
+    private fun num(s: String): Double? = s.trim().replace(".", "").replace(',', '.').toDoubleOrNull()
+    private fun dec(s: String): Double? = s.trim().replace(',', '.').toDoubleOrNull()
+
+    private fun formBox() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(4), dp(20), 0) }
+
+    private fun editIncome(inc: Income?, day: String, session: Long?) {
+        val amount = field("Monto (CLP)", inc?.let { Math.round(it.amount).toString() } ?: "")
+        val note = field("Detalle (opcional), ej: viaje Uber", inc?.note ?: "", false).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        val box = formBox(); box.addView(amount); box.addView(note)
+        dialog().setTitle(if (inc == null) "Agregar ingreso" else "Editar ingreso").setView(box)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Guardar") { _, _ ->
+                val v = num(amount.text.toString())
+                if (v == null || v <= 0) { setStatus("Monto no válido."); return@setPositiveButton }
+                if (inc == null) Store.addIncome(day, session, v, note.text.toString().trim())
+                else Store.editIncome(inc.id, v, note.text.toString().trim())
+            }.show()
+        amount.requestFocus()
+    }
+
+    /** Consumo y precio de la bencina: de una sesión, o los valores por defecto si [se] es null. */
+    private fun fuelDialog(se: Session?, then: (() -> Unit)? = null) {
+        fun fmt(v: Double) = if (v > 0) String.format(LOCALE_CL, "%.1f", v).removeSuffix(",0") else ""
+        val kmpl = field("Rendimiento (km por litro), ej: 12,5", fmt(se?.kmPerL ?: Store.kmPerL)).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        val price = field("Precio bencina ($ por litro), ej: 1.290", (se?.fuelPrice ?: Store.fuelPrice).takeIf { it > 0 }?.let { Math.round(it).toString() } ?: "")
+        val km = se?.let { field("Km recorridos", fmt(it.km)).apply { inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL } }
+        val box = formBox()
+        box.addView(tv("Rendimiento del auto (km/l)", 12f, MUT)); box.addView(kmpl)
+        box.addView(tv("Precio de la bencina ($/l)", 12f, MUT)); box.addView(price)
+        if (km != null) { box.addView(tv("Km recorridos (medidos por GPS; puedes corregirlos)", 12f, MUT)); box.addView(km) }
+        val title = when { se != null -> "Bencina de la sesión"; then != null -> "Nueva sesión"; else -> "Consumo y bencina" }
+        dialog().setTitle(title).setView(box)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton(if (then != null) "Iniciar" else "Guardar") { _, _ ->
+                val k = dec(kmpl.text.toString()) ?: 0.0
+                val p = num(price.text.toString()) ?: 0.0
+                if (se != null) Store.updateSession(se.id, k, p, km?.let { dec(it.text.toString()) })
+                else Store.setFuelDefaults(k, p)
+                then?.invoke()
+            }.show()
     }
 
     private fun field(hint: String, value: String, number: Boolean = true) = EditText(this).apply {
@@ -362,8 +535,14 @@ class MainActivity : Activity() {
         val d = JSONObject()
         val marks = JSONArray()
         if (mapMode == 0) {
-            val track = Store.readTrack(viewDay)
-            val passes = Store.snapshot().filter { dayKey(it.t) == viewDay }
+            val sum = Store.summaries()[viewDay]
+            val ses = sum?.blocks?.mapNotNull { it.session }.orEmpty()
+            val track = if (ses.isEmpty()) Store.readTrack(viewDay) else {
+                val now = System.currentTimeMillis()
+                val files = ses.flatMap { s -> listOf(s.day, dayKey(s.end ?: now)) }.toSortedSet()
+                files.flatMap { Store.readTrack(it) }.filter { f -> ses.any { it.contains(f.t, now) } }.sortedBy { it.t }
+            }
+            val passes = sum?.blocks?.flatMap { it.passes }.orEmpty()
             key = "r|$viewDay|${track.size}|${passes.size}|" + passes.sumOf { Store.priceOf(it) ?: 0.0 }
             if (key == mapShown) return
             val segs = JSONArray()
@@ -412,7 +591,7 @@ class MainActivity : Activity() {
     private fun dialog() = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
 
     private fun confirmClear() {
-        dialog().setTitle("Borrar registros").setMessage("Se borrarán todas las pasadas guardadas. Las tarifas se conservan.")
+        dialog().setTitle("Borrar registros").setMessage("Se borrarán todas las sesiones, pasadas e ingresos. Las tarifas se conservan.")
             .setNegativeButton("Cancelar", null)
             .setPositiveButton("Borrar") { _, _ -> Store.clearPasses() }.show()
     }
@@ -481,6 +660,8 @@ class MainActivity : Activity() {
             pm.isIgnoringBatteryOptimizations(packageName), "Permitir") { requestBatteryExemption() })
         steps.add(Step("Aviso flotante", "Muestra unos segundos cada pórtico detectado, con el botón Descartar, encima de Waze u otras apps.",
             Settings.canDrawOverlays(this), "Permitir") { requestOverlay() })
+        steps.add(Step("Consumo del auto y bencina", "Para estimar el gasto en bencina de cada sesión. Se puede cambiar al iniciar cada sesión.",
+            Store.kmPerL > 0 && Store.fuelPrice > 0, "Indicar") { fuelDialog(null) })
         steps.add(Step("Pórticos y tarifas", "Se descargan de internet y se actualizan solos.",
             Store.gantries.isNotEmpty(), "Descargar") { downloadGantries(null) })
 
@@ -502,7 +683,7 @@ class MainActivity : Activity() {
         guideCol.addView(tv("En Xiaomi, Huawei, Oppo, Vivo y algunos Samsung hay un paso extra: en los ajustes de la app, deja Batería en \"Sin restricciones\" y activa \"Inicio automático\" si aparece.", 12f, MUT)
             .apply { setPadding(0, dp(8), 0, dp(8)) })
         guideCol.addView(btn("Abrir ajustes de la app") { openAppSettings() })
-        guideCol.addView(tv("Después, toca \"Iniciar seguimiento\" antes de salir: el registro sigue solo hasta que lo detengas.", 12f, MUT)
+        guideCol.addView(tv("Después, toca \"Iniciar sesión\" antes de salir: el registro sigue solo hasta que lo detengas.", 12f, MUT)
             .apply { setPadding(0, 0, 0, dp(12)) })
         val pending = steps.count { !it.ok }
         guideCol.addView(btn(if (pending == 0) "Listo" else "Continuar de todos modos ($pending pendientes)", if (pending == 0) ACC else CARD,
@@ -514,6 +695,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (guide.visibility == View.VISIBLE) { if (Store.onboarded) guide.visibility = View.GONE; return }
+        if (detail.visibility == View.VISIBLE) { closeDetail(); return }
         super.onBackPressed()
     }
 
@@ -547,7 +729,7 @@ class MainActivity : Activity() {
         else setStatus("Permiso de ubicación denegado.")
     }
 
-    private fun beginTracking() { ensureGantries { launchService() } }
+    private fun beginTracking() { ensureGantries { fuelDialog(null) { launchService() } } }
 
     private fun requestOverlay() {
         if (Settings.canDrawOverlays(this)) { setStatus("El aviso flotante ya está permitido."); return }
@@ -556,6 +738,22 @@ class MainActivity : Activity() {
 
     private fun pick(req: Int) {
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), req)
+    }
+
+    private fun createFile(req: Int, name: String, mime: String) {
+        startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE, name), req)
+    }
+
+    private fun importRecords(uri: Uri) {
+        ensureGantries {
+            try {
+                val text = contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
+                val list = parseRecordsCsv(text, Store.gantries)
+                val n = Store.importPasses(list)
+                if (list.isNotEmpty()) viewDay = dayKey(list.last().t)
+                setStatus("${list.size} registros leídos · $n agregados.")
+            } catch (e: Exception) { setStatus("No se pudo importar: ${e.message}") }
+        }
     }
 
     private fun create(req: Int, name: String) {
@@ -624,6 +822,20 @@ class MainActivity : Activity() {
                 setStatus("CSV exportado.")
             } catch (e: Exception) { setStatus("No se pudo exportar: ${e.message}") }
             REQ_IMPORT -> importTrack(uri)
+            REQ_RECORDS -> importRecords(uri)
+            REQ_BACKUP_OUT -> try {
+                contentResolver.openOutputStream(uri)?.use { it.write(Store.backupJson().toByteArray(Charsets.UTF_8)) }
+                setStatus("Respaldo guardado.")
+            } catch (e: Exception) { setStatus("No se pudo guardar el respaldo: ${e.message}") }
+            REQ_BACKUP_IN -> {
+                if (TrackingService.running) { setStatus("Detén la sesión antes de restaurar un respaldo."); return }
+                try {
+                    val text = contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
+                    confirm("Restaurar respaldo", "Se reemplazan todas las sesiones, pasadas e ingresos actuales por los del respaldo.") {
+                        try { Store.restoreBackup(text); setStatus("Respaldo restaurado.") } catch (e: Exception) { setStatus("Respaldo no válido: ${e.message}") }
+                    }
+                } catch (e: Exception) { setStatus("No se pudo leer el respaldo: ${e.message}") }
+            }
             REQ_TARIFFS -> importTariffs(uri)
             REQ_GANTRIES_CSV -> exportGantries(uri)
         }

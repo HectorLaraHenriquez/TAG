@@ -46,6 +46,8 @@ class TrackingService : Service() {
     private var wake: PowerManager.WakeLock? = null
     private var listening = false
     private var lastSaved: Fix? = null
+    private val odometer = Odometer()
+    private var lastNotif = 0L
     private val ui = Handler(Looper.getMainLooper())
     private var popup: View? = null
     private val hidePopup = Runnable { removePopup() }
@@ -105,6 +107,9 @@ class TrackingService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mitag:tracking").apply { acquire(12 * 60 * 60 * 1000L) }
             running = true
+            Store.startSession()          // si ya hay una abierta (reinicio del sistema), la continúa
+            odometer.reset()
+            refreshNotification()
             Store.status = "Buscando GPS…"
             Store.notifyChanged()
         }
@@ -116,18 +121,23 @@ class TrackingService : Service() {
             Store.status = "Señal GPS débil (±${Math.round(loc.accuracy)} m)…"; Store.notifyChanged(); return
         }
         val fix = Fix(loc.latitude, loc.longitude, loc.time)
+        val dist = odometer.feed(fix, if (loc.hasAccuracy()) loc.accuracy else 10f)
+        Store.addDistance(dist, fix.t)
         val ls = lastSaved
         if (ls == null || haversine(ls, fix) >= 10 || dayKey(ls.t) != dayKey(fix.t)) { Store.appendTrack(fix); lastSaved = fix }
         val found = detector?.feed(fix) ?: emptyList()
         val added = Store.addPasses(found)
         Store.status = "Siguiendo · ±${Math.round(loc.accuracy)} m" + if (added.isNotEmpty()) " · pórtico registrado" else ""
+        if (added.isNotEmpty() || System.currentTimeMillis() - lastNotif > 30_000) refreshNotification()
         if (added.isNotEmpty()) {
-            refreshNotification()
             announce(added.last())
         } else Store.notifyChanged()
     }
 
-    private fun refreshNotification() = getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification())
+    private fun refreshNotification() {
+        lastNotif = System.currentTimeMillis()
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification())
+    }
 
     private fun discard(t: Long, id: Long) {
         Store.deletePass(t, id)
@@ -198,7 +208,9 @@ class TrackingService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        val (n, total) = Store.dayStats(dayKey(System.currentTimeMillis()))
+        val s = Store.activeSession()
+        val blk = s?.let { a -> Store.summaries()[a.day]?.blocks?.firstOrNull { it.session?.id == a.id } }
+        val n = blk?.passes?.size ?: 0
         val stop = PendingIntent.getService(
             this, 0, Intent(this, TrackingService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -208,8 +220,9 @@ class TrackingService : Service() {
         )
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .setContentTitle("TAG TRACKER · Hoy ${money(total)}")
-            .setContentText("$n pórtico" + (if (n == 1) "" else "s"))
+            .setContentTitle(if (s == null) "TAG TRACKER" else "Sesión desde ${hhmm(s.start)} · TAG ${money(blk?.tag ?: 0.0)}")
+            .setContentText(formatKm(s?.km ?: 0.0) + " · $n pórtico" + (if (n == 1) "" else "s") +
+                (if ((blk?.fuel ?: 0.0) > 0) " · bencina ${money(blk!!.fuel)}" else ""))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
@@ -220,6 +233,7 @@ class TrackingService : Service() {
     override fun onDestroy() {
         removePopup()
         try { lm.removeUpdates(listener) } catch (e: Exception) {}
+        if (listening) Store.endSession()
         listening = false
         try { wake?.takeIf { it.isHeld }?.release() } catch (e: Exception) {}
         wake = null

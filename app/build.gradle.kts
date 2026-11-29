@@ -11,12 +11,23 @@ android {
         applicationId = "cl.mitag"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.4.0"
+        versionCode = 6
+        versionName = "2.0.0"
+    }
+
+    // Clave fija: permite instalar cada versión nueva encima de la anterior sin perder datos.
+    signingConfigs {
+        create("fija") {
+            storeFile = file("tagtracker.keystore")
+            storePassword = "tagtracker"
+            keyAlias = "tagtracker"
+            keyPassword = "tagtracker"
+        }
     }
 
     buildTypes {
-        release { isMinifyEnabled = false }
+        debug { signingConfig = signingConfigs.getByName("fija") }
+        release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("fija") }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

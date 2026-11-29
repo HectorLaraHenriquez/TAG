@@ -19,10 +19,6 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      - name: Keystore previo del runner
-        run: |
-          ls -la ~/.android || echo "sin ~/.android"
-          if [ -f ~/.android/debug.keystore ]; then keytool -list -v -keystore ~/.android/debug.keystore -storepass android | grep -E "SHA256|Valid"; fi
       - name: Tests y APK debug
         run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
       - name: Renombrar APK

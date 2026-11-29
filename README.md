@@ -13,6 +13,27 @@ App Android nativa (Kotlin) que registra automáticamente, en segundo plano mien
 - Importa recorridos GPX o CSV (columnas `time`, `lat`, `lon`, p. ej. de GPSLogger) y exporta registros a CSV con el selector de archivos del sistema.
 - Notificación persistente con el total del día y botón **Detener**.
 
+## Sesiones, bencina e ingresos
+- Cada vez que tocas **Iniciar sesión** se crea una sesión, hasta que la detienes. Puede haber varias por día.
+- Al iniciar se pide el rendimiento del auto (km/l) y el precio de la bencina ($/l), con los últimos valores ya puestos.
+- La sesión registra la hora de inicio y fin y los km recorridos (GPS). La bencina estimada es km ÷ km/l × $/l.
+- La sesión pertenece al día en que partió: si empiezas a las 23:00 y terminas a la 01:30, todo cuenta en el día de inicio.
+- La pestaña **Sesiones** muestra la fecha como título (‹ › para cambiar de día) y el neto del día: ingresos − TAG − bencina.
+- Al tocar una sesión se ven sus movimientos: ingresos (+), pórticos (−) y bencina (−). Con **+ Agregar ingreso** se suman ingresos a mano; también hay un **+ Ingreso del día** fuera de las sesiones.
+- Las pasadas registradas antes de esta versión aparecen como "Sin sesión".
+
+## Actualizar sin perder datos
+Desde la versión 2.0 todos los APK se firman con la misma clave (`app/tagtracker.keystore`), así que cada versión nueva se instala encima de la anterior y conserva los datos.
+
+Las versiones 1.x se firmaban con una clave distinta en cada compilación, por lo que **la 2.0 no se puede instalar encima de una 1.x**. Para pasar los datos:
+1. En la versión instalada: Ajustes → **Exportar registros a CSV** y guarda el archivo.
+2. Desinstala la app e instala la 2.0.
+3. Ajustes → **Importar registros (CSV exportado)**.
+
+Las tarifas fijadas a mano en 1.x no viajan en el CSV (las publicadas se descargan solas). Desde la 2.0 también existe **Exportar respaldo completo** / **Restaurar respaldo** (sesiones, pasadas, ingresos y tarifas manuales).
+
+La clave está en el repositorio público para que el CI firme sin configuración: cualquiera podría firmar un APK que se instale encima de esta app, así que instala solo APK descargados de este repositorio.
+
 ## Instalar el APK
 1. En GitHub: pestaña **Actions** → último run verde de `build` → artifact `tag-tracker-debug-apk` (o el Release si hay un tag `v*`).
 2. Descomprime el artifact y pasa `tag-tracker-debug.apk` al teléfono.

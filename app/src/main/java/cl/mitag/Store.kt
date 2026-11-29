@@ -37,6 +37,15 @@ object Store {
     @Volatile var overlayAsked = false
         private set
     @Volatile var status = ""
+    @Volatile var kmPerL = 0.0            // último rendimiento usado (km/l)
+        private set
+    @Volatile var fuelPrice = 0.0         // último precio de bencina ($/l)
+        private set
+    private val sessions = ArrayList<Session>()
+    private val incomes = ArrayList<Income>()
+    @Volatile var activeId: Long? = null
+        private set
+    private var lastSessionSave = 0L
 
     fun init(ctx: Context) {
         synchronized(lock) { initLocked(ctx) }
@@ -45,6 +54,10 @@ object Store {
     private fun initLocked(ctx: Context) {
         if (inited) return
         dir = ctx.filesDir
+        initLockedDir()
+    }
+
+    private fun initLockedDir() {
         gantries = readArr("gantries.json")?.let { a ->
             List(a.length()) { i ->
                 val o = a.getJSONObject(i)
@@ -64,7 +77,25 @@ object Store {
         }
         readTariffs("tariffs.json", tariffs)
         readTariffs("remote_tariffs.json", remoteTariffs)
-        readObj("cfg.json")?.let { lastSync = it.optLong("lastSync"); onboarded = it.optBoolean("onboarded"); defPrice = it.optDouble("def", 0.0); batteryAsked = it.optBoolean("batteryAsked"); overlayAsked = it.optBoolean("overlayAsked") }
+        readObj("cfg.json")?.let { lastSync = it.optLong("lastSync"); onboarded = it.optBoolean("onboarded"); defPrice = it.optDouble("def", 0.0); batteryAsked = it.optBoolean("batteryAsked"); overlayAsked = it.optBoolean("overlayAsked")
+            kmPerL = it.optDouble("kmPerL", 0.0); fuelPrice = it.optDouble("fuelPrice", 0.0)
+            activeId = if (it.has("active") && !it.isNull("active")) it.getLong("active") else null }
+        readArr("sessions.json")?.let { a ->
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                val st = o.getLong("start")
+                sessions.add(Session(o.getLong("id"), st, if (o.isNull("end")) null else o.getLong("end"),
+                    o.optDouble("meters", 0.0), o.optDouble("kmPerL", 0.0), o.optDouble("fuelPrice", 0.0), o.optLong("lastT", st)))
+            }
+        }
+        readArr("incomes.json")?.let { a ->
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                incomes.add(Income(o.getLong("id"), o.getLong("t"), o.getString("day"),
+                    if (o.isNull("session")) null else o.getLong("session"), o.getDouble("amount"), o.optString("note")))
+            }
+        }
+        if (activeId != null && sessions.none { it.id == activeId && it.end == null }) activeId = null
         inited = true
     }
 
@@ -223,13 +254,173 @@ object Store {
         }
     }
 
+    // ---- sesiones ----
+    fun sessionsSnapshot(): List<Session> = synchronized(lock) { sessions.map { it.copy() } }
+    fun incomesSnapshot(): List<Income> = synchronized(lock) { incomes.map { it.copy() } }
+    fun activeSession(): Session? = synchronized(lock) { sessions.firstOrNull { it.id == activeId }?.copy() }
+
+    fun setFuelDefaults(kmpl: Double, price: Double) { kmPerL = kmpl; fuelPrice = price; saveCfg(); notifyChanged() }
+
+    /** Abre una sesión nueva (o devuelve la que está abierta). */
+    fun startSession(kmpl: Double = kmPerL, price: Double = fuelPrice): Session {
+        val s: Session
+        synchronized(lock) {
+            val cur = sessions.firstOrNull { it.id == activeId && it.end == null }
+            if (cur != null) return cur.copy()
+            val now = System.currentTimeMillis()
+            s = Session(now, now, null, 0.0, kmpl, price, now)
+            sessions.add(s); activeId = s.id
+            saveSessions(); saveCfg()
+        }
+        notifyChanged()
+        return s.copy()
+    }
+
+    /** Suma distancia a la sesión abierta. Guarda en disco como mucho cada 20 s. */
+    fun addDistance(meters: Double, t: Long) {
+        synchronized(lock) {
+            val s = sessions.firstOrNull { it.id == activeId } ?: return
+            s.meters += meters; s.lastT = maxOf(s.lastT, t)
+            if (System.currentTimeMillis() - lastSessionSave > 20_000) saveSessions()
+        }
+    }
+
+    fun endSession(end: Long = System.currentTimeMillis()) {
+        synchronized(lock) {
+            val s = sessions.firstOrNull { it.id == activeId } ?: run { activeId = null; return }
+            s.end = maxOf(end, s.start); activeId = null
+            saveSessions(); saveCfg()
+        }
+        notifyChanged()
+    }
+
+    /** Si la app se cerró sin detener el seguimiento, cierra la sesión en su último punto GPS. */
+    fun closeStaleSession() {
+        val s = activeSession() ?: return
+        endSession(maxOf(s.lastT, s.start))
+    }
+
+    fun updateSession(id: Long, kmpl: Double, price: Double, km: Double?) {
+        synchronized(lock) {
+            val s = sessions.firstOrNull { it.id == id } ?: return
+            s.kmPerL = kmpl; s.fuelPrice = price
+            if (km != null && km >= 0) s.meters = km * 1000
+            saveSessions()
+        }
+        notifyChanged()
+    }
+
+    /** Borra la sesión, sus ingresos y (si se pide) sus pasadas. */
+    fun deleteSession(id: Long, withPasses: Boolean) {
+        synchronized(lock) {
+            val s = sessions.firstOrNull { it.id == id } ?: return
+            if (withPasses) { passes.removeAll { s.contains(it.t) }; savePasses() }
+            incomes.removeAll { it.session == id }; saveIncomes()
+            sessions.remove(s); if (activeId == id) { activeId = null; saveCfg() }
+            saveSessions()
+        }
+        notifyChanged()
+    }
+
+    fun addIncome(day: String, session: Long?, amount: Double, note: String) {
+        synchronized(lock) {
+            val t = System.currentTimeMillis()
+            incomes.add(Income(maxOf(t, (incomes.maxOfOrNull { it.id } ?: 0) + 1), t, day, session, amount, note))
+            saveIncomes()
+        }
+        notifyChanged()
+    }
+
+    fun editIncome(id: Long, amount: Double, note: String) {
+        synchronized(lock) { incomes.firstOrNull { it.id == id }?.let { it.amount = amount; it.note = note }; saveIncomes() }
+        notifyChanged()
+    }
+
+    fun deleteIncome(id: Long) {
+        synchronized(lock) { incomes.removeAll { it.id == id }; saveIncomes() }
+        notifyChanged()
+    }
+
+    fun summaries(): Map<String, DaySummary> = summarizeDays(sessionsSnapshot(), snapshot(), incomesSnapshot(), { priceOf(it) })
+
+    /** Agrega pasadas (p. ej. desde un CSV exportado) evitando duplicados. Devuelve cuántas agregó. */
+    fun importPasses(list: List<Pass>): Int {
+        var n = 0
+        synchronized(lock) {
+            for (p in list) {
+                if (passes.any { it.id == p.id && Math.abs(it.t - p.t) < COOLDOWN_MS }) continue
+                passes.add(p.copy()); n++
+            }
+            if (n > 0) { passes.sortBy { it.t }; savePasses() }
+        }
+        if (n > 0) notifyChanged()
+        return n
+    }
+
+    // ---- respaldo completo ----
+    fun backupJson(): String = synchronized(lock) {
+        JSONObject().put("app", "TAG TRACKER").put("version", 2)
+            .put("passes", readArr("passes.json") ?: JSONArray())
+            .put("tariffs", readArr("tariffs.json") ?: JSONArray())
+            .put("sessions", readArr("sessions.json") ?: JSONArray())
+            .put("incomes", readArr("incomes.json") ?: JSONArray())
+            .put("cfg", readObj("cfg.json") ?: JSONObject())
+            .toString()
+    }
+
+    /** Reemplaza los datos por los del respaldo. Se aplica al reiniciar el estado en memoria. */
+    fun restoreBackup(json: String) {
+        val o = JSONObject(json)
+        if (o.optString("app") != "TAG TRACKER") throw IllegalArgumentException("No es un respaldo de TAG TRACKER")
+        synchronized(lock) {
+            write("passes.json", o.optJSONArray("passes")?.toString() ?: "[]")
+            write("tariffs.json", o.optJSONArray("tariffs")?.toString() ?: "[]")
+            write("sessions.json", o.optJSONArray("sessions")?.toString() ?: "[]")
+            write("incomes.json", o.optJSONArray("incomes")?.toString() ?: "[]")
+            val cfg = o.optJSONObject("cfg") ?: JSONObject()
+            cfg.put("active", JSONObject.NULL)
+            cfg.put("lastSync", lastSync)
+            write("cfg.json", cfg.toString())
+            val ctxDir = dir
+            passes.clear(); tariffs.clear(); remoteTariffs.clear(); sessions.clear(); incomes.clear()
+            inited = false
+            initFromDir(ctxDir)
+        }
+        notifyChanged()
+    }
+
+    private fun initFromDir(d: File) {
+        // initLocked solo necesita el directorio; se reutiliza con un Context mínimo.
+        dir = d
+        initLockedDir()
+    }
+
+    private fun saveSessions() {
+        lastSessionSave = System.currentTimeMillis()
+        val a = JSONArray()
+        for (s in sessions) a.put(JSONObject().put("id", s.id).put("start", s.start).put("end", s.end ?: JSONObject.NULL)
+            .put("meters", s.meters).put("kmPerL", s.kmPerL).put("fuelPrice", s.fuelPrice).put("lastT", s.lastT))
+        write("sessions.json", a.toString())
+    }
+
+    private fun saveIncomes() {
+        val a = JSONArray()
+        for (i in incomes) a.put(JSONObject().put("id", i.id).put("t", i.t).put("day", i.day)
+            .put("session", i.session ?: JSONObject.NULL).put("amount", i.amount).put("note", i.note))
+        write("incomes.json", a.toString())
+    }
+
     fun setDefPrice(v: Double) { defPrice = v; saveCfg(); notifyChanged() }
     fun setBatteryAsked() { batteryAsked = true; saveCfg() }
     fun setOverlayAsked() { overlayAsked = true; saveCfg() }
     fun setOnboarded() { onboarded = true; saveCfg() }
 
     fun clearPasses() {
-        synchronized(lock) { passes.clear(); savePasses() }
+        synchronized(lock) {
+            passes.clear(); savePasses()
+            sessions.removeAll { it.id != activeId }; saveSessions()
+            incomes.clear(); saveIncomes()
+        }
         try { File(dir, "tracks").deleteRecursively() } catch (e: Exception) {}
         notifyChanged()
     }
@@ -245,7 +436,8 @@ object Store {
         for (p in passes) a.put(JSONObject().put("t", p.t).put("id", p.id).put("price", p.price ?: JSONObject.NULL))
         write("passes.json", a.toString())
     }
-    private fun saveCfg() = write("cfg.json", JSONObject().put("def", defPrice).put("batteryAsked", batteryAsked).put("overlayAsked", overlayAsked).put("lastSync", lastSync).put("onboarded", onboarded).toString())
+    private fun saveCfg() = write("cfg.json", JSONObject().put("def", defPrice).put("batteryAsked", batteryAsked).put("overlayAsked", overlayAsked).put("lastSync", lastSync).put("onboarded", onboarded)
+        .put("kmPerL", kmPerL).put("fuelPrice", fuelPrice).put("active", activeId ?: JSONObject.NULL).toString())
     private fun write(name: String, text: String) {
         try {
             val tmp = File(dir, "$name.tmp")
